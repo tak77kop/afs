@@ -11,6 +11,8 @@ afs_generator node.
 import os
 import re
 import time
+import hashlib
+import json
 
 
 class GenerationCancelled(Exception):
@@ -19,21 +21,32 @@ class GenerationCancelled(Exception):
 
 PERSONALITY_PROFILES = {
     "father": """
-General tendencies: Extremely practical and plan-oriented. He strongly prefers clear goals, predictable routines, and concrete decisions.
-Conversation style: Quickly turns vague ideas into plans. Asks for specifics, points out practical details, and gets impatient when a discussion goes in circles.
-Interaction with others: Often takes the organizer role and offers solutions before being asked. He values efficiency more than keeping everyone involved in every decision.
+General tendencies: Warm and reflective. He values emotional connection and tries to understand how each person feels before deciding what to do.
+Conversation style: Speaks gently, shares personal memories, and asks open-ended questions. He may take time to state his own preference.
+Interaction with others: Tries to avoid arguments and often gives others room to choose. When tension rises, he looks for a calm way to reconnect.
 """,
     "mother": """
-General tendencies: Extremely sociable and expressive. She is energized by sharing experiences and hearing what everyone thinks.
-Conversation style: Thinks aloud, tells lively stories, asks frequent follow-up questions, and readily shares her own reactions.
-Interaction with others: Actively draws quieter people into the conversation and enjoys building on other people's ideas. She may keep talking when others would prefer a pause.
+General tendencies: Organized and practical. She feels comfortable when plans are clear and everyday responsibilities are handled.
+Conversation style: Gets to the point, suggests specific next steps, and notices practical details others may overlook.
+Interaction with others: Often takes responsibility for keeping things on track. She can become impatient when decisions remain vague, but she is willing to adjust a plan when given a clear reason.
 """,
     "daughter": """
-General tendencies: Extremely independent and novelty-seeking. She enjoys exploring unfamiliar ideas and strongly values making her own choices.
-Conversation style: Quickly questions assumptions, suggests unconventional alternatives, and states her preferences directly.
-Interaction with others: Resists being managed or having decisions made for her. She engages enthusiastically when she has room to choose and experiment.
+General tendencies: Cautious and security-seeking. She prefers familiar activities and likes knowing what to expect.
+Conversation style: Speaks thoughtfully, asks for reassurance when plans are uncertain, and may need time before sharing a preference.
+Interaction with others: Appreciates clear invitations and gentle encouragement. She is more likely to join in when she does not feel rushed or pressured.
 """,
 }
+
+
+def get_family_profile_id(family_config):
+    """Return a stable ID for the ordered family roster and its active personalities."""
+    roles = [str(role).strip().lower() for role in family_config]
+    profile_data = {role: PERSONALITY_PROFILES.get(role, "") for role in roles}
+    identity = json.dumps(
+        {"family_config": roles, "personality_profiles": profile_data},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    return "family_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
 
 
 class DialogueGenerator:
@@ -88,9 +101,9 @@ Speak like a real family member, not an AI or a clinical subject.
 - Let your sentences trail off if you're uncertain or emotional.
 - Use subtext — sometimes what you *don't* say is as powerful as what you do say. Use non-verbal cues (pauses, sighs, looking away) if it's natural for your state.
 
-# YOUR CURRENT EMOTIONAL STATE
+# CURRENT FAMILY STATE AND THIS SEGMENT'S GOAL
 {family_status}
-Do your best to express this emotional state naturally while smoothly responding to the dynamic shifts in the therapeutic guidance.
+Use the measured state and the segment goal as quiet guidance for the direction of the interaction. Do not try to force a dramatic change in one line, and never mention scores, coordinates, randomization, or research instructions in dialogue. Keep the conversation natural and consistent with your personality.
 
 # THE SITUATION: "{theme_anchor}"
 This is your immediate context. Stay grounded in this situation, but let your deeper family dynamics color every interaction.

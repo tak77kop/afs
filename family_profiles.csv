@@ -1,0 +1,16 @@
+family_id,member_role,member_order,family_members,personality_profile
+family_b8de866b7f91,father,1,"father, mother, daughter","
+General tendencies: Extremely practical and plan-oriented. He strongly prefers clear goals, predictable routines, and concrete decisions.
+Conversation style: Quickly turns vague ideas into plans. Asks for specifics, points out practical details, and gets impatient when a discussion goes in circles.
+Interaction with others: Often takes the organizer role and offers solutions before being asked. He values efficiency more than keeping everyone involved in every decision.
+"
+family_b8de866b7f91,mother,2,"father, mother, daughter","
+General tendencies: Extremely sociable and expressive. She is energized by sharing experiences and hearing what everyone thinks.
+Conversation style: Thinks aloud, tells lively stories, asks frequent follow-up questions, and readily shares her own reactions.
+Interaction with others: Actively draws quieter people into the conversation and enjoys building on other people's ideas. She may keep talking when others would prefer a pause.
+"
+family_b8de866b7f91,daughter,3,"father, mother, daughter","
+General tendencies: Extremely independent and novelty-seeking. She enjoys exploring unfamiliar ideas and strongly values making her own choices.
+Conversation style: Quickly questions assumptions, suggests unconventional alternatives, and states her preferences directly.
+Interaction with others: Resists being managed or having decisions made for her. She engages enthusiastically when she has room to choose and experiment.
+"

@@ -10,8 +10,10 @@ to CSV, and appending targets to the history file. Called from the afs_therapist
 
 import csv
 import datetime
+import json
 import math
 import os
+import re
 
 
 class FacesReportGenerator:
@@ -678,39 +680,67 @@ class FacesReportGenerator:
         return save_path
 
     def log_evaluation_to_csv(self, step_id, member_results, mean_ratings, current_pcts, x, y, tx, ty,
-                               coh_ratio, flex_ratio, tot_ratio, target_scores):
+                               coh_ratio, flex_ratio, tot_ratio, target_scores,
+                               target_selection_mode="gradient_descent"):
         """Append one step's evaluation result to `evaluation_history.csv`."""
         csv_file = os.path.join(self.db_dir, "evaluation_history.csv")
         file_exists = os.path.exists(csv_file)
 
         try:
-            with open(csv_file, 'a', encoding='utf-8', newline='') as f:
-                writer = csv.writer(f)
-                if not file_exists:
-                    header = ["Timestamp", "StepID", "Cohesion_Dim", "Flexibility_Dim", "Target_X", "Target_Y", "Coh_Ratio", "Flex_Ratio", "Tot_Ratio"]
-                    for k in target_scores.keys():
-                        header.append(f"Target_{k}")
-                    header.extend(["Member_Raw_Scores_JSON", "Mean_Ratings_JSON"])
-                    writer.writerow(header)
+            base_header = ["Timestamp", "StepID", "Cohesion_Dim", "Flexibility_Dim", "Target_X", "Target_Y", "Coh_Ratio", "Flex_Ratio", "Tot_Ratio"]
+            if file_exists:
+                with open(csv_file, "r", encoding="utf-8", newline="") as existing:
+                    header = next(csv.reader(existing), base_header)
+            else:
+                header = base_header + [f"Target_{key}" for key in (target_scores or {})]
+                header.extend(["Member_Raw_Scores_JSON", "Mean_Ratings_JSON", "Target_Selection_Mode"])
 
-                import json
-                row = [datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), step_id, round(x, 2), round(y, 2), round(tx, 2), round(ty, 2), round(coh_ratio, 2), round(flex_ratio, 2), round(tot_ratio, 2)]
-                for k in target_scores.keys():
-                    row.append(round(target_scores[k], 2))
-                row.append(json.dumps(member_results, ensure_ascii=False))
-                row.append(json.dumps(mean_ratings, ensure_ascii=False))
-                writer.writerow(row)
+            values = {
+                "Timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "StepID": step_id,
+                "Cohesion_Dim": round(x, 2), "Flexibility_Dim": round(y, 2),
+                "Target_X": round(tx, 2), "Target_Y": round(ty, 2),
+                "Coh_Ratio": round(coh_ratio, 2), "Flex_Ratio": round(flex_ratio, 2),
+                "Tot_Ratio": round(tot_ratio, 2),
+                "Member_Raw_Scores_JSON": json.dumps(member_results, ensure_ascii=False),
+                "Mean_Ratings_JSON": json.dumps(mean_ratings, ensure_ascii=False),
+                "Target_Selection_Mode": target_selection_mode,
+            }
+            for key, value in (target_scores or {}).items():
+                values[f"Target_{key}"] = round(value, 2)
+
+            with open(csv_file, 'a', encoding='utf-8', newline='') as f:
+                writer = csv.DictWriter(f, fieldnames=header)
+                if not file_exists:
+                    writer.writeheader()
+                writer.writerow({key: values.get(key, "") for key in header})
         except Exception as e:
             self.logger.error(f"Failed to log evaluation to CSV: {e}")
 
-    def update_history_with_targets(self, history_file: str, scores: dict, tx: float, ty: float):
+    def update_history_with_targets(self, history_file: str, scores: dict, tx: float, ty: float,
+                                   step_id: str, result_x: float, result_y: float,
+                                   state_before_x: float, state_before_y: float,
+                                   segment_target_x: float, segment_target_y: float,
+                                   conversation_turns: str,
+                                   target_selection_mode: str = "gradient_descent",
+                                   next_target_selection_mode: str = "gradient_descent"):
         """Append the next session's therapeutic target to the conversation history file (used as LLM context)."""
-        update = f"\n[THERAPIST_STALL_SESSION_ANALYSIS]\n"
-        update += f"Determined Therapeutic Target for Next Session: ({tx:.1f}, {ty:.1f})\n"
-        update += "Targeted FACES IV Percentile Scores (Steering towards center):\n"
-        for k, v in scores.items():
-            update += f"- {k}: {int(v)}\n"
-        update += "(Strategic Objective: Aggressively maneuver family towards the 'Balanced' zone (50, 50))\n"
+        update = f"\n[THERAPIST_STATE_TRANSITION]\n"
+        update += f"Evaluation Step: {step_id}\n"
+        update += f"Conversation Turns: {conversation_turns}\n"
+        update += f"State Before Conversation: ({state_before_x:.1f}, {state_before_y:.1f})\n"
+        update += f"Target Coordinates for This Conversation Segment: ({segment_target_x:.1f}, {segment_target_y:.1f})\n"
+        update += f"State After Conversation: ({result_x:.1f}, {result_y:.1f})\n"
+        update += f"Target Selection Mode for This Segment: {target_selection_mode}\n"
+        update += f"Next Segment Goal Selection Mode: {next_target_selection_mode}\n"
+        update += f"Selected Goal for Next Segment: ({tx:.1f}, {ty:.1f})\n"
+        if target_selection_mode == "random":
+            update += "(Strategic Objective: Explore the selected random goal direction during the segment)\n"
+        else:
+            update += "Targeted FACES IV Percentile Scores (Steering towards center):\n"
+            for k, v in (scores or {}).items():
+                update += f"- {k}: {int(v)}\n"
+            update += "(Strategic Objective: Aggressively maneuver family towards the 'Balanced' zone (50, 50))\n"
         with open(history_file, "a", encoding="utf-8") as f:
             f.write(update)
             f.flush()
@@ -718,3 +748,211 @@ class FacesReportGenerator:
                 os.fsync(f.fileno())
             except Exception:
                 pass
+
+    def export_family_profile_csv(self, output_file: str, family_id: str,
+                                  family_config: list, personality_profiles: dict):
+        """Upsert one row per family member, migrating the previous packed JSON format."""
+        headers = ["family_id", "member_role", "member_order", "family_members", "personality_profile"]
+        members_text = ", ".join(family_config)
+        rows_by_member = {}
+        try:
+            if os.path.exists(output_file):
+                with open(output_file, "r", encoding="utf-8-sig", newline="") as f:
+                    reader = csv.DictReader(f)
+                    old_headers = reader.fieldnames or []
+                    for row in reader:
+                        old_family_id = row.get("family_id", "")
+                        if not old_family_id:
+                            continue
+                        if "member_role" in old_headers:
+                            key = (old_family_id, row.get("member_role", ""))
+                            rows_by_member[key] = [row.get(column, "") for column in headers]
+                        elif "personality_profiles_json" in old_headers:
+                            # Migrate the former one-row-per-family JSON representation.
+                            try:
+                                roles = json.loads(row.get("family_config_json") or "[]")
+                                profiles = json.loads(row.get("personality_profiles_json") or "{}")
+                            except (TypeError, json.JSONDecodeError):
+                                continue
+                            for index, role in enumerate(roles):
+                                key = (old_family_id, role)
+                                rows_by_member[key] = [
+                                    old_family_id, role, str(index + 1), ", ".join(roles),
+                                    profiles.get(role, ""),
+                                ]
+
+            # Replace the active family's current roster while preserving other IDs.
+            rows_by_member = {
+                key: row for key, row in rows_by_member.items() if key[0] != family_id
+            }
+            for index, role in enumerate(family_config):
+                rows_by_member[(family_id, role)] = [
+                    family_id, role, str(index + 1), members_text,
+                    personality_profiles.get(role, ""),
+                ]
+            os.makedirs(os.path.dirname(output_file), exist_ok=True)
+            with open(output_file, "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(headers)
+                writer.writerows(rows_by_member.values())
+        except Exception as e:
+            self.logger.error(f"Failed to export family profile CSV: {e}")
+
+    def export_training_csv(self, history_file: str, output_file: str,
+                            family_id: str, session_id: str, initial_coords: dict):
+        """Export conversation turns with their matching state-transition annotations."""
+        try:
+            with open(history_file, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+
+            transitions = {}
+            active = None
+            for line in lines:
+                value = line.strip()
+                if value.startswith("[THERAPIST_STATE_TRANSITION]"):
+                    if active and active.get("conversation_turns"):
+                        transitions[active["conversation_turns"]] = active
+                    active = {"target_scores": {}}
+                    continue
+                if active is None:
+                    continue
+                if value.startswith("["):
+                    if active.get("conversation_turns"):
+                        transitions[active["conversation_turns"]] = active
+                    active = None
+                    continue
+                if value.startswith("Evaluation Step:"):
+                    active["evaluation_step"] = value.split(":", 1)[1].strip()
+                elif value.startswith("Conversation Turns:"):
+                    active["conversation_turns"] = value.split(":", 1)[1].strip()
+                elif value.startswith("State Before Conversation:"):
+                    active["state_before"] = value.split(":", 1)[1].strip().strip("()")
+                elif value.startswith("Target Coordinates for This Conversation Segment:"):
+                    active["segment_target"] = value.split(":", 1)[1].strip().strip("()")
+                elif value.startswith("State After Conversation:"):
+                    active["state_after"] = value.split(":", 1)[1].strip().strip("()")
+                elif value.startswith("Determined Therapeutic Target for Next Session:"):
+                    active["target"] = value.split(":", 1)[1].strip().strip("()")
+                elif value.startswith("Selected Goal for Next Segment:"):
+                    active["target"] = value.split(":", 1)[1].strip().strip("()")
+                elif value.startswith("Target Selection Mode for This Segment:"):
+                    active["target_selection_mode"] = value.split(":", 1)[1].strip()
+                elif value.startswith("- ") and ":" in value:
+                    key, score = value[2:].split(":", 1)
+                    try:
+                        active["target_scores"][key.strip()] = float(score.strip())
+                    except ValueError:
+                        pass
+            if active and active.get("conversation_turns"):
+                transitions[active["conversation_turns"]] = active
+
+            # Older transition blocks recorded only the target for the following
+            # segment. Derive the active target for their conversation block from
+            # the configured initial point and preceding evaluation target.
+            initial_x = initial_coords.get("x", 8.0)
+            initial_y = initial_coords.get("y", 8.0)
+            def range_start_number(turn_range):
+                first = turn_range.split("..", 1)[0]
+                match = re.match(r"^S\d+_T(\d+)$", first)
+                return int(match.group(1)) if match else 0
+            for turn_range, details in sorted(transitions.items(), key=lambda item: range_start_number(item[0])):
+                if not details.get("segment_target"):
+                    details["segment_target"] = f"{initial_x},{initial_y}"
+                next_target = details.get("target", "")
+                if next_target:
+                    try:
+                        initial_x, initial_y = [float(part.strip()) for part in next_target.split(",", 1)]
+                    except (TypeError, ValueError):
+                        pass
+
+            turn_pattern = re.compile(r"^(S\d+_T\d+),(.*)$")
+            turn_rows = []
+            headers = [
+                "family_id", "session_id", "segment_id", "turn_id", "history_before_json",
+                "state_before_x", "state_before_y", "target_x", "target_y",
+                "target_selection_mode",
+                "next_speaker", "recipient", "utterance_type", "utterance", "voice_id_1", "voice_id_2",
+                "style", "description", "delay", "state_after_x", "state_after_y",
+                "is_segment_end", "evaluation_step", "target_scores_json",
+                "parse_status", "raw_history_line",
+            ]
+            recent_history = []
+            for line in lines:
+                raw_line = line.rstrip("\r\n")
+                match = turn_pattern.match(raw_line)
+                if not match:
+                    continue
+                turn_id, csv_text = match.groups()
+                try:
+                    fields = next(csv.reader([csv_text], skipinitialspace=True, strict=True))
+                except csv.Error:
+                    fields = []
+                parse_status = "ok" if len(fields) == 9 else "needs_review"
+                # When the fixed speaker/recipient/type/dialogue/voice/style prefix
+                # is intact, extra commas can safely be rejoined into the free-text
+                # description field. Keep ambiguous rows untouched for review.
+                if (len(fields) > 9 and len(fields) >= 9
+                        and fields[4] == fields[5] and fields[6].strip()):
+                    fields = fields[:7] + [",".join(fields[7:-1]), fields[-1]]
+                    parse_status = "reconstructed"
+                # Do not assign shifted values to training columns when the layout
+                # is ambiguous; preserve the complete source line below.
+                if parse_status == "needs_review":
+                    fields = (fields[:3] + [""] * 6) if len(fields) >= 3 else [""] * 9
+                step = turn_id.split("_T", 1)[0]
+                transition = None
+                for turn_range, details in transitions.items():
+                    if ".." in turn_range:
+                        first, last = turn_range.split("..", 1)
+                        first_match = re.match(r"^(S\d+)_T(\d+)$", first)
+                        last_match = re.match(r"^(S\d+)_T(\d+)$", last)
+                        current_match = re.match(r"^(S\d+)_T(\d+)$", turn_id)
+                        if (first_match and last_match and current_match
+                                and first_match.group(1) == current_match.group(1) == last_match.group(1)
+                                and int(first_match.group(2)) <= int(current_match.group(2)) <= int(last_match.group(2))):
+                            transition = details
+                            break
+                def pair(name):
+                    raw = (transition or {}).get(name, "")
+                    values = [item.strip() for item in raw.split(",", 1)]
+                    return (values + [""])[:2]
+                before_x, before_y = pair("state_before")
+                after_x, after_y = pair("state_after")
+                target_x, target_y = pair("segment_target")
+                turn_match = re.match(r"^(S\d+)_T(\d+)$", turn_id)
+                end_match = re.match(r"^S\d+_T(\d+)$", (transition or {}).get("conversation_turns", "").split("..")[-1])
+                is_segment_end = bool(turn_match and end_match and turn_id.endswith(f"_T{end_match.group(1)}"))
+                row_state_after_x, row_state_after_y = (after_x, after_y) if is_segment_end else ("", "")
+                speaker = fields[0] if fields else ""
+                recipient = fields[1] if len(fields) > 1 else ""
+                utterance_type = fields[2] if len(fields) > 2 else ""
+                utterance = fields[3] if len(fields) > 3 else ""
+                voice_1 = fields[4] if len(fields) > 4 else ""
+                voice_2 = fields[5] if len(fields) > 5 else ""
+                style = fields[6] if len(fields) > 6 else ""
+                description = fields[7] if len(fields) > 7 else ""
+                delay = fields[8] if len(fields) > 8 else ""
+                turn_rows.append([
+                    family_id, session_id, step, turn_id,
+                    json.dumps(recent_history[-12:], ensure_ascii=False),
+                    before_x, before_y, target_x, target_y,
+                    (transition or {}).get("target_selection_mode", ""),
+                    speaker, recipient, utterance_type, utterance, voice_1, voice_2, style,
+                    description, delay, row_state_after_x, row_state_after_y,
+                    str(is_segment_end).lower(), (transition or {}).get("evaluation_step", ""),
+                    json.dumps((transition or {}).get("target_scores", {}), ensure_ascii=False),
+                    parse_status, raw_line,
+                ])
+                if speaker and utterance:
+                    recent_history.append({
+                        "turn_id": turn_id, "speaker": speaker,
+                        "recipient": recipient, "utterance": utterance,
+                    })
+
+            os.makedirs(os.path.dirname(output_file), exist_ok=True)
+            with open(output_file, "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(headers)
+                writer.writerows(turn_rows)
+        except Exception as e:
+            self.logger.error(f"Failed to export training CSV: {e}")

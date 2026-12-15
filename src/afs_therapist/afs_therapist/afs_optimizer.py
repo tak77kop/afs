@@ -3,10 +3,10 @@
 """
 AFS Optimizer node.
 
-Takes the current evaluation result received from Evaluator and computes the next
-session's target coordinates (tx, ty) using gradient descent. The gradient descent
-calculation itself is handled by `gradient_optimizer.GradientOptimizer` (logic
-layer); this file only handles ROS2 publish/subscribe (the communication layer).
+Takes the current evaluation result received from Evaluator and selects the next
+segment's target coordinates using the configured strategy. Gradient descent is
+handled by `gradient_optimizer.GradientOptimizer`; random exploration samples a
+direction around the current state. This file handles ROS2 communication.
 """
 
 import rclpy
@@ -15,7 +15,7 @@ from std_msgs.msg import String
 import json
 import os
 
-from afs_therapist.gradient_optimizer import GradientOptimizer
+from afs_therapist.gradient_optimizer import GradientOptimizer, sample_random_target
 
 
 class AFSOptimizer(Node):
@@ -29,6 +29,9 @@ class AFSOptimizer(Node):
         self.OMEGA_2 = 0.1
         self.OMEGA_3 = 0.05
         self.LEARNING_RATE_SCALING = 0.005
+        self.target_selection_mode = "gradient_descent"
+        self.random_target_min_step = 5.0
+        self.random_target_max_step = 15.0
 
         # --- ROS2 communication setup ---
         self.create_subscription(String, 'afs_optimizer_request', self.request_callback, 10)
@@ -58,6 +61,9 @@ class AFSOptimizer(Node):
                     self.OMEGA_2 = config.get("w2", 0.1)
                     self.OMEGA_3 = config.get("w3", 0.05)
                     self.LEARNING_RATE_SCALING = config.get("learning_rate_scaling", 0.005)
+                    self.target_selection_mode = config.get("target_selection_mode", "gradient_descent")
+                    self.random_target_min_step = config.get("random_target_min_step", 5.0)
+                    self.random_target_max_step = config.get("random_target_max_step", 15.0)
         except Exception:
             pass
 
@@ -75,14 +81,17 @@ class AFSOptimizer(Node):
             mean_ratings = data.get("mean_ratings")
             member_scores = data.get("member_scores", {})
 
-            # Calculate next target subscale scores using gradient descent (logic layer)
-            target_scores = self.optimizer.calculate_gradient(pcts, x, y)
-
-            # Next session's target coordinates (tx, ty on the circumplex model)
-            tx = target_scores["Balanced Cohesion"] + (target_scores["Enmeshed"] - target_scores["Disengaged"]) / 2.0
-            ty = target_scores["Balanced Flexibility"] + (target_scores["Chaotic"] - target_scores["Rigid"]) / 2.0
-            tx = max(5.0, min(95.0, tx))
-            ty = max(5.0, min(95.0, ty))
+            if self.target_selection_mode == "random":
+                tx, ty = sample_random_target(
+                    x, y, self.random_target_min_step, self.random_target_max_step
+                )
+                target_scores = {}
+            else:
+                target_scores = self.optimizer.calculate_gradient(pcts, x, y)
+                tx = target_scores["Balanced Cohesion"] + (target_scores["Enmeshed"] - target_scores["Disengaged"]) / 2.0
+                ty = target_scores["Balanced Flexibility"] + (target_scores["Chaotic"] - target_scores["Rigid"]) / 2.0
+                tx = max(5.0, min(95.0, tx))
+                ty = max(5.0, min(95.0, ty))
 
             final_results = {
                 "step_id": step_id,
@@ -90,6 +99,7 @@ class AFSOptimizer(Node):
                 "tx": tx, "ty": ty,
                 "pcts": pcts,
                 "target_scores": target_scores,
+                "target_selection_mode": self.target_selection_mode,
                 "coh_ratio": coh_ratio,
                 "flex_ratio": flex_ratio,
                 "tot_ratio": tot_ratio,
@@ -98,7 +108,9 @@ class AFSOptimizer(Node):
             }
 
             self.result_pub.publish(String(data=json.dumps(final_results)))
-            self.get_logger().info(f"Optimization calculated for {step_id}: Target({tx:.1f}, {ty:.1f})")
+            self.get_logger().info(
+                f"Next segment goal ({self.target_selection_mode}) for {step_id}: ({tx:.1f}, {ty:.1f})"
+            )
 
         except Exception as e:
             self.get_logger().error(f"Error in optimizer request processing: {e}")

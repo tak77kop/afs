@@ -258,12 +258,10 @@ class AFSTTS(Node):
                 audio_file = None
                 try:
                     self.get_logger().info(f"Playback worker: Waiting for synthesis task for {role}...")
-                    attempts = max(1, int(self.client.api_max_attempts))
-                    synthesis_timeout = max(
-                        70.0,
-                        self.client.api_timeout_seconds * attempts + (attempts - 1),
-                    )
-                    audio_file = await asyncio.wait_for(gen_task, timeout=synthesis_timeout)
+                    # Bound the turn wait even when TTS retries each time out.
+                    # The API retry budget can otherwise hold the conversation for
+                    # roughly 154 seconds (30 seconds x 5 attempts plus backoff).
+                    audio_file = await asyncio.wait_for(gen_task, timeout=70.0)
                     self.get_logger().info(f"Playback worker: synthesis RESUMED/READY for {role}.")
                 except asyncio.TimeoutError:
                     self.get_logger().error(f"Playback worker: synthesis TIMEOUT for {role}. Abandoning.")

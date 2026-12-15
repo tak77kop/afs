@@ -14,6 +14,33 @@ Disengaged, Enmeshed, Rigid, Chaotic) are the six numbers this step adjusts.
 """
 
 
+import math
+import random
+
+
+def sample_random_target(x: float, y: float, min_step: float = 5.0,
+                         max_step: float = 15.0) -> tuple[float, float]:
+    """Choose a nearby random goal in the FACES IV coordinate plane."""
+    min_step = max(0.1, float(min_step))
+    max_step = max(min_step, float(max_step))
+    x, y = max(5.0, min(95.0, float(x))), max(5.0, min(95.0, float(y)))
+    for _ in range(100):
+        angle = random.uniform(0.0, 2.0 * math.pi)
+        distance = random.uniform(min_step, max_step)
+        target_x = x + distance * math.cos(angle)
+        target_y = y + distance * math.sin(angle)
+        if 5.0 <= target_x <= 95.0 and 5.0 <= target_y <= 95.0:
+            return round(target_x, 2), round(target_y, 2)
+    # Extremely large configured steps may leave no valid random segment.
+    # Point toward the interior in that exceptional case.
+    dx, dy = 50.0 - x, 50.0 - y
+    norm = math.hypot(dx, dy)
+    if norm == 0.0:
+        dx, dy, norm = 1.0, 0.0, 1.0
+    distance = min(max_step, norm)
+    return round(x + distance * dx / norm, 2), round(y + distance * dy / norm, 2)
+
+
 class GradientOptimizer:
     """Logic class that computes the next target scores using gradient descent (no rclpy dependency)."""
 

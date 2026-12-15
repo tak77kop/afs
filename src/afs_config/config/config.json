@@ -36,10 +36,13 @@
   "w2": 1.0,
   "w3": 1.2,
   "turns_per_step": 10,
+  "target_selection_mode": "random",
+  "random_target_min_step": 5.0,
+  "random_target_max_step": 15.0,
   "terminal_mode": "xterm",
   "initial_coords": {
-    "x": 50.0,
-    "y": 50.0
+    "x": 35.0,
+    "y": 65.0
   },
   "learning_rate_scaling": 0.15,
   "llm_model": "gemini-3.1-flash-lite",
@@ -63,6 +66,9 @@
     "text_to_speech": 5
   },
   "generation_watchdog_timeout_seconds": 120.0,
+  "evaluation_watchdog_timeout_seconds": 210.0,
+  "member_evaluation_timeout_seconds": 150.0,
+  "evaluation_result_timeout_seconds": 30.0,
   "llm_temperature": 1.0,
   "llm_evaluation_model": "gemini-3.1-flash-lite",
   "llm_evaluation_temperature": 1.0,

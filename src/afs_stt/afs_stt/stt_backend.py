@@ -83,9 +83,30 @@ class GeminiLiveRecorder:
         self.on_end = on_end
         self.on_speech_status_change = on_speech_status_change
         self._is_speech_active = False
+        self._no_input_device_notice_logged = False
 
     async def _record_audio(self) -> bytes:
         """Record audio while detecting start/end of speech via VAD. Returns raw 16kHz PCM bytes."""
+        # PortAudio uses device ID -1 for "system default". In headless Docker
+        # environments there may be no default input; avoid opening a stream in
+        # that case, which otherwise emits the same native error continuously.
+        input_device = self.device_index
+        if input_device is None:
+            try:
+                default_input = sd.default.device[0]
+                input_device = int(default_input) if default_input is not None else -1
+            except Exception:
+                input_device = -1
+        if input_device is None or input_device < 0:
+            if not self._no_input_device_notice_logged and self.logger:
+                self.logger.info(
+                    "AFS STT is idle: no default audio input device is available."
+                )
+                self._no_input_device_notice_logged = True
+            await asyncio.sleep(5.0)
+            return b""
+        self._no_input_device_notice_logged = False
+
         speech_started = False
         silence_counter = 0
         speech_frame_counter = 0
@@ -100,15 +121,15 @@ class GeminiLiveRecorder:
         actual_rate = target_rate
         needs_resample = False
 
-        if self.device_index is not None:
-            dev_info = sd.query_devices(self.device_index)
+        if input_device is not None:
+            dev_info = sd.query_devices(input_device)
             dev_default_rate = int(dev_info['default_samplerate'])
             # Try target rate first; if unsupported by hardware, fall back to default rate and resample.
             # webrtcvad supported rates: 8000, 16000, 32000, 48000
             try:
-                sd.check_input_settings(device=self.device_index, samplerate=target_rate, channels=1, dtype='int16')
+                sd.check_input_settings(device=input_device, samplerate=target_rate, channels=1, dtype='int16')
             except Exception:
-                self.logger.info(f"Device {self.device_index} does not support {target_rate}Hz. Using {dev_default_rate}Hz with resampling.")
+                self.logger.info(f"Device {input_device} does not support {target_rate}Hz. Using {dev_default_rate}Hz with resampling.")
                 actual_rate = dev_default_rate
                 needs_resample = True
 
@@ -120,7 +141,7 @@ class GeminiLiveRecorder:
                 blocksize=actual_frame_size,
                 dtype="int16",
                 channels=1,
-                device=self.device_index,
+                device=input_device,
             ) as mic:
                 self.logger.info(f"AFS STT: Idle (Waiting for speech...) [Device rate: {actual_rate}Hz]")
                 while rclpy.ok():
@@ -191,6 +212,7 @@ class GeminiLiveRecorder:
                             break
         except Exception as e:
             self.logger.error(f"Error in STT recorder: {e}")
+            await asyncio.sleep(5.0)
 
         return b"".join(recorded_frames)
 

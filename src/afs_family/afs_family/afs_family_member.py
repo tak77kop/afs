@@ -149,16 +149,22 @@ class AFSFamilyMember(Node):
         self.is_user_intervention_active_for_publishing_block = False
         self.pending_delay = 1.0
         self.next_generation_queued = False  # One-ahead queue guard: only one background generation at a time
-        self.audio_synthesis_requested = False
         self.step_count = 0
         self.waiting_for_evaluation = False
         self._evaluation_state_lock = threading.RLock()
+        self.active_evaluation_step_id = None
+        self.evaluation_start_time = 0.0
+        # Leave room for the therapist's 150s member-collection and 30s
+        # calculation deadlines, plus their 5s timer polling interval.
+        self.evaluation_watchdog_timeout_seconds = 210.0
         self.pending_turn_start = None
         self.turns_per_step = 10
         self.initial_coords = {"x": 8.0, "y": 8.0}
+        self.target_selection_mode = "gradient_descent"
         self.pending_intervention_text = None
         self.pending_relay_recipient = None
         self.pending_eval_step_id = None  # Track if we are the one to trigger evaluation
+        self.last_completion_handled_step = -1
         self.language = "en"
         self.llm_model = "gpt-5.2-chat-latest"
         self.llm_temperature = 1.0
@@ -231,6 +237,7 @@ class AFSFamilyMember(Node):
         self.intervention_resolved_pub = self.create_publisher(String, 'afs_intervention_resolved', 10)
         self.toio_move_finished_publisher = self.create_publisher(String, 'afs_toio_move_finished', 10)
         self.trigger_eval_pub = self.create_publisher(String, 'afs_trigger_evaluation', 10)
+        self.evaluation_complete_pub = self.create_publisher(String, 'afs_evaluation_complete', 10)
         self.generator_req_pub = self.create_publisher(String, 'afs_generator_request', 10)
         self.generator_cancel_pub = self.create_publisher(String, 'afs_generator_cancel', 10)
         self.member_eval_req_pub = self.create_publisher(String, 'afs_member_eval_request', 10)
@@ -273,6 +280,7 @@ class AFSFamilyMember(Node):
                     config = json.load(f)
                     self.turns_per_step = config.get("turns_per_step", 10)
                     self.initial_coords = config.get("initial_coords", {"x": 8.0, "y": 8.0})
+                    self.target_selection_mode = config.get("target_selection_mode", "gradient_descent")
                     self.language = config.get("language", "en").lower()
                     self.llm_model = config.get("llm_model", "gpt-5.2-chat-latest")
                     self.llm_temperature = config.get("llm_temperature", 1.0)
@@ -283,6 +291,10 @@ class AFSFamilyMember(Node):
                     self.generation_watchdog_timeout_seconds = config.get(
                         "generation_watchdog_timeout_seconds",
                         self.generation_watchdog_timeout_seconds,
+                    )
+                    self.evaluation_watchdog_timeout_seconds = config.get(
+                        "evaluation_watchdog_timeout_seconds",
+                        self.evaluation_watchdog_timeout_seconds,
                     )
         except Exception as e:
             self.get_logger().error(f"Config load error: {e}")
@@ -408,6 +420,22 @@ class AFSFamilyMember(Node):
                     self.active_docs_request_id = None
                     should_retrigger = self.start_signal_deferred
 
+        evaluation_timeout_step = None
+        evaluation_elapsed = 0.0
+        with self._evaluation_state_lock:
+            if self.waiting_for_evaluation and self.evaluation_start_time:
+                evaluation_elapsed = time.time() - self.evaluation_start_time
+                if evaluation_elapsed > self.evaluation_watchdog_timeout_seconds:
+                    evaluation_timeout_step = self.active_evaluation_step_id or self.pending_eval_step_id
+        if evaluation_timeout_step:
+            self.get_logger().error(
+                f"[{self.role}] Evaluation {evaluation_timeout_step} timed out after "
+                f"{evaluation_elapsed:.1f}s; releasing evaluation wait."
+            )
+            # Publish a session-wide completion so the leader can resume even
+            # when this timeout was detected by another family member.
+            self.evaluation_complete_pub.publish(String(data=evaluation_timeout_step))
+
         if stale_request_id:
             self.generator_cancel_pub.publish(
                 String(data=json.dumps({"request_id": stale_request_id, "role": self.role}))
@@ -462,12 +490,21 @@ class AFSFamilyMember(Node):
                         pass
 
                 if not trajectory:
-                    x = self.initial_coords.get("x", 8.0)
-                    y = self.initial_coords.get("y", 8.0)
+                    current_x = self.initial_coords.get("x", 8.0)
+                    current_y = self.initial_coords.get("y", 8.0)
+                    target_x, target_y = current_x, current_y
+                    active_target_mode = self.target_selection_mode
                 else:
                     last = trajectory[-1]
-                    x = last.get("target_x", last.get("x", 8.0))
-                    y = last.get("target_y", last.get("y", 8.0))
+                    current_x = last.get("result_x", last.get("x", self.initial_coords.get("x", 8.0)))
+                    current_y = last.get("result_y", last.get("y", self.initial_coords.get("y", 8.0)))
+                    target_x = last.get("target_x", current_x)
+                    target_y = last.get("target_y", current_y)
+                    active_target_mode = last.get("target_selection_mode", self.target_selection_mode)
+
+                # Behavioral guidance describes the segment goal. The dialogue
+                # receives both the measured state and goal so the distinction is clear.
+                x, y = target_x, target_y
 
                 # 2. Request documents from DocumentProcessor
                 self.behavioral_descriptors = None
@@ -488,7 +525,24 @@ class AFSFamilyMember(Node):
                 if self.behavioral_descriptors is None or self.glass_castle_data is None:
                     self.get_logger().info(f"[{self.role}] Proceeding with default/empty clinical info (Timeout reached).")
 
-                family_status = f"(Score: Cohesion={x:.1f}, Flexibility={y:.1f})\n"
+                family_status = (
+                    f"Current measured FACES IV state: Cohesion={current_x:.1f}, Flexibility={current_y:.1f}.\n"
+                    f"Goal for this {self.turns_per_step}-turn conversation segment: "
+                    f"Cohesion={target_x:.1f}, Flexibility={target_y:.1f}.\n"
+                    f"Goal vector from current state: ΔCohesion={target_x - current_x:+.1f}, "
+                    f"ΔFlexibility={target_y - current_y:+.1f}.\n"
+                )
+                if active_target_mode == "random":
+                    family_status += (
+                        "This is a randomly selected experimental goal for this segment. "
+                        "Let the conversation gently explore that direction; do not mention coordinates, "
+                        "scores, targets, or research instructions aloud.\n"
+                    )
+                else:
+                    family_status += (
+                        "Use the segment goal as subtle conversational guidance; do not mention coordinates "
+                        "or scores aloud.\n"
+                    )
                 family_status += f"\n# FACES IV Behavioral Guidelines (STRICTLY FOLLOW THESE)\n{bev_info}"
 
                 # 4. Prepare and Send to Generator
@@ -634,11 +688,6 @@ class AFSFamilyMember(Node):
                     self.start_signal_deferred = False
                 elif is_initial_statement:
                     self.get_logger().info(f"[{self.role}] Staging initial statement.")
-                else:
-                    # Pre-synthesis for regular turns if needed
-                    if self.pending_scenario_conversation:
-                        self.tts.speak(self.pending_scenario_conversation, delay=self.pending_delay)
-                        self.audio_synthesis_requested = True
 
             with self.generation_lock:
                 self.is_generating_scenario = False
@@ -700,10 +749,12 @@ class AFSFamilyMember(Node):
                     self.get_logger().debug(f"[{self.role}] Step boundary reached ({turns_after} turns). Evaluation will follow. Early relay suppressed.")
                     with self._evaluation_state_lock:
                         self.waiting_for_evaluation = True
+                        self.evaluation_start_time = time.time()
                         step_idx = turns_after // self.turns_per_step
+                        self.active_evaluation_step_id = f"S{step_idx}"
                         if step_idx > self.last_triggered_step:
                             self.last_triggered_step = step_idx
-                            self.pending_eval_step_id = f"S{step_idx}"
+                            self.pending_eval_step_id = self.active_evaluation_step_id
                     self.pending_relay_recipient = None
 
                 # Enforce fixed voice id in the scenario string for TTS
@@ -720,8 +771,7 @@ class AFSFamilyMember(Node):
         self.update_history(self.pending_scenario_conversation)
 
         # Enforce fixed voice
-        if not self.audio_synthesis_requested:
-            self.tts.speak(self.pending_scenario_conversation, delay=self.pending_delay)
+        self.tts.speak(self.pending_scenario_conversation, delay=self.pending_delay)
 
         self.family_publisher.publish(String(data=self.pending_scenario_conversation))
 
@@ -749,7 +799,6 @@ class AFSFamilyMember(Node):
             self.pending_tts_finish = False
             self.tts_finished_callback(String(data=f"finished,{self.role}"))
 
-        self.audio_synthesis_requested = False
         if from_leader_instruction:
             self.stt_resume_pub.publish(String(data="resume"))
 
@@ -819,14 +868,19 @@ class AFSFamilyMember(Node):
                                 self.pending_relay_recipient = None  # Stop relay if evaluation is pending
 
                     # 2. SYNCHRONIZED TERMINAL OUTPUT
-                    if self.last_publish_metadata:
-                        m = self.last_publish_metadata
-                        print(f"{m['color']}\n[{self.role} -> {m['recipient']}]")
-                        print(f"{m['turn_label']}: {m['dialogue']}{self.COLOR_MAP['reset']}\n")
-                        self.last_publish_metadata = None  # Consume the metadata
+                    self._print_pending_turn_output()
 
         except Exception as e:
             self.get_logger().error(f"Error in tts_status_callback: {e}")
+
+    def _print_pending_turn_output(self):
+        """Print the current turn once, whether playback start or finish arrives first."""
+        if not self.last_publish_metadata:
+            return
+        metadata = self.last_publish_metadata
+        print(f"{metadata['color']}\n[{self.role} -> {metadata['recipient']}]")
+        print(f"{metadata['turn_label']}: {metadata['dialogue']}{self.COLOR_MAP['reset']}\n")
+        self.last_publish_metadata = None
 
     def tts_finished_callback(self, msg: String):
         """On receiving the speech-playback-finished notice, run the move command if one is pending, otherwise mark the turn as complete immediately."""
@@ -842,6 +896,11 @@ class AFSFamilyMember(Node):
                 return
         except Exception:
             return
+
+        # The TTS node emits `finished` even when synthesis failed and no
+        # `start` status was sent. In that case, still show the generated turn
+        # in the monitor instead of making the dialogue appear to skip a line.
+        self._print_pending_turn_output()
 
         if self.pending_move_command and self.pending_move_command.lower() != 'none':
             self.get_logger().info(f"TTS finished. Executing move: {self.pending_move_command}")
@@ -925,13 +984,14 @@ class AFSFamilyMember(Node):
             self.is_turn_active = False
             self.pending_scenario_conversation = None
             self.pending_scenario_move = None
-            self.audio_synthesis_requested = False
             self.next_generation_queued = False
             self.pending_tts_finish = False
             self.next_turn_recipient = None
             self.pending_relay_recipient = None
             with self._evaluation_state_lock:
                 self.waiting_for_evaluation = False
+                self.active_evaluation_step_id = None
+                self.evaluation_start_time = 0.0
                 self.pending_turn_start = None
             with self.generation_lock:
                 self.is_generating_scenario = False
@@ -970,7 +1030,8 @@ class AFSFamilyMember(Node):
         # Discard any stale pending jobs from before the intervention
         self.pending_scenario_conversation = None
         self.pending_scenario_move = None
-        self.audio_synthesis_requested = False
+        self.active_evaluation_step_id = None
+        self.evaluation_start_time = 0.0
         self.next_generation_queued = False
         self.pending_tts_finish = False
         with self.generation_lock:
@@ -985,8 +1046,34 @@ class AFSFamilyMember(Node):
 
     def evaluation_complete_callback(self, msg: String):
         """On the FACES IV evaluation-complete notice, clear the pending state, and resume the conversation if I am the leader."""
+        completed_step = msg.data.strip()
+        try:
+            completed_index = int(completed_step.lstrip("S"))
+        except ValueError:
+            self.get_logger().warning(f"[{self.role}] Ignoring invalid evaluation completion: {completed_step!r}.")
+            return
+        if completed_index < 1:
+            self.get_logger().warning(f"[{self.role}] Ignoring invalid evaluation step: {completed_step!r}.")
+            return
+
         with self._evaluation_state_lock:
+            if completed_index <= self.last_completion_handled_step:
+                self.get_logger().debug(f"[{self.role}] Ignoring duplicate/stale completion for {completed_step}.")
+                return
+            if self.active_evaluation_step_id and completed_step != self.active_evaluation_step_id:
+                self.get_logger().debug(
+                    f"[{self.role}] Ignoring stale evaluation completion for {completed_step}; "
+                    f"waiting for {self.active_evaluation_step_id}."
+                )
+                return
+            # The therapist broadcasts one global completion to every member.
+            # The leader must process it even when it was not the last speaker
+            # and therefore never entered its local evaluation-wait state.
+            self.last_completion_handled_step = completed_index
             self.waiting_for_evaluation = False
+            self.last_evaluated_step = max(self.last_evaluated_step, completed_index)
+            self.active_evaluation_step_id = None
+            self.evaluation_start_time = 0.0
             pending_turn_start = self.pending_turn_start
             self.pending_turn_start = None
             # Clear any pending scenario to force fresh generation for the new step guidelines.
@@ -994,7 +1081,6 @@ class AFSFamilyMember(Node):
             # resume_turn cannot publish an old pre-generated scenario.
             self.pending_scenario_conversation = None
             self.pending_scenario_move = None
-            self.audio_synthesis_requested = False
         self.get_logger().debug(f"[{self.role}] Evaluation complete for {msg.data}. Cleared evaluation wait.")
 
         # A resume command can arrive before this node processes the completion
@@ -1075,6 +1161,8 @@ class AFSFamilyMember(Node):
         self.last_evaluated_step = step_idx
         with self._evaluation_state_lock:
             self.waiting_for_evaluation = True
+            self.active_evaluation_step_id = step_id
+            self.evaluation_start_time = time.time()
 
         history = self.load_full_history()
 
